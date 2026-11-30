@@ -2,14 +2,52 @@ name: Build RazerFight APK
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'RazerFight_Bevy_Rust_v0.1.1_CI.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: razerfight-android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '2'
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Extract source ZIP
+        shell: bash
+        run: |
+          ARCHIVE="$GITHUB_WORKSPACE/RazerFight_Bevy_Rust_v0.1.1_CI.zip"
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "::error::Source ZIP not found in repository root"
+            exit 1
+          fi
+
+          PROJECT="$RUNNER_TEMP/razerfight-source"
+          mkdir -p "$PROJECT"
+
+          unzip -t "$ARCHIVE"
+          unzip -q "$ARCHIVE" -d "$PROJECT"
+
+          test -f "$PROJECT/Cargo.toml"
+          test -f "$PROJECT/src/lib.rs"
+          test -f "$PROJECT/assets/scene/scene.json"
+
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/razerfight-target" >> "$GITHUB_ENV"
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -24,27 +62,77 @@ jobs:
 
       - name: Install Android tools
         run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          sdkmanager "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      - name: Install Rust
+      - name: Install Rust and cargo-apk
         run: |
           rustup update stable
           rustup default stable
           rustup target add aarch64-linux-android
-          cargo install cargo-apk --locked
+          cargo install cargo-apk --version 0.10.0 --locked
+
+      - name: Prepare test signing key
+        run: |
+          KEY="$RUNNER_TEMP/razerfight-debug.keystore"
+
+          keytool -genkeypair \
+            -keystore "$KEY" \
+            -storetype JKS \
+            -storepass android \
+            -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          echo "CARGO_APK_RELEASE_KEYSTORE=$KEY" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
 
       - name: Build APK
+        shell: bash
         run: |
-          PROJECT=$(find . -name Cargo.toml -not -path "*/target/*" -print -quit)
-          test -n "$PROJECT"
-          cd "$(dirname "$PROJECT")"
-          cargo apk build --lib
+          cd "$PROJECT_DIR"
+          cargo apk build --lib --release
+
+      - name: Verify and stage APK
+        shell: bash
+        run: |
+          APK=$(find "$CARGO_TARGET_DIR" -type f -name '*.apk' -print -quit)
+
+          if [ -z "$APK" ]; then
+            echo "::error::APK not found"
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+
+          cp "$APK" "$GITHUB_WORKSPACE/dist/RazerFight-ARM64.apk"
+
+          APK="$GITHUB_WORKSPACE/dist/RazerFight-ARM64.apk"
+
+          unzip -t "$APK"
+
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+
+          python3 - "$APK" <<'PYVERIFY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = set(z.namelist())
+              assert any(n.startswith('lib/arm64-v8a/') and n.endswith('.so') for n in names), 'ARM64 library missing'
+              for name in ('Background_1.png', 'arena.png', 'layer1_1.png'):
+                  assert 'assets/scene/' + name in names, 'Missing scene asset: ' + name
+          PYVERIFY
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: RazerFight-ARM64
-          path: "**/target/**/*.apk"
+          path: dist/RazerFight-ARM64.apk
           if-no-files-found: error
+          retention-days: 14
